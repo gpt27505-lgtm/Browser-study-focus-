@@ -39,6 +39,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -64,8 +65,9 @@ class MainActivity : AppCompatActivity() {
 
         // Process-level flag: only resets when the app is killed from Recents (RAM)
         // and launched fresh again. Survives split-screen/floating-window/rotation.
-        private var hasShownLaunchResetInProcess: Boolean = false
+        private var hasShownLaunchOverlayInProcess: Boolean = false
         private const val LAUNCH_RESET_VISIBLE_MS: Long = 3000L
+        private const val LAUNCH_SETUP_VISIBLE_MS: Long = 4500L
     }
 
     private val targetUrl: String = BuildConfig.TARGET_URL
@@ -74,7 +76,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var webViewContainer: FrameLayout
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var launchActionsRow: LinearLayout
     private lateinit var floatingResetButton: TextView
+    private lateinit var floatingSetupStatsButton: TextView
     private lateinit var statusBanner: TextView
 
     private var webView: WebView? = null
@@ -85,7 +89,7 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var bannerHideRunnable: Runnable? = null
-    private var resetHideRunnable: Runnable? = null
+    private var overlayHideRunnable: Runnable? = null
 
     private var lastDownloadUrl: String? = null
     private var lastDownloadTimeMs: Long = 0L
@@ -103,21 +107,28 @@ class MainActivity : AppCompatActivity() {
         // Create the initial shielded WebView and load the locked website
         attachFreshWebView(loadHome = true)
 
+        // Silently sync recent study time to the user's linked SAF file in the background
+        StudyHistoryManager.syncInBackground(applicationContext)
+
         val justReset = intent?.getBooleanExtra(EXTRA_JUST_RESET, false) == true
         if (justReset) {
-            // Skip re-showing the Reset button immediately after a completed reset
-            hasShownLaunchResetInProcess = true
+            hasShownLaunchOverlayInProcess = true
             intent.removeExtra(EXTRA_JUST_RESET)
             showStatusBanner("All app data wiped • Fresh identity ready", isError = false)
         } else {
-            // Show the floating Reset button ONLY for 3 seconds on a fresh cold start
-            maybeShowLaunchResetButton()
+            maybeShowLaunchOverlay()
         }
     }
 
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Quietly merge today's session time into the linked history file when leaving
+        StudyHistoryManager.syncInBackground(applicationContext)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -147,8 +158,6 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Builds a pure, edge-to-edge fullscreen layout with zero permanent toolbars.
-     * Only overlays: thin loading bar (hidden once loaded), 3-second launch Reset pill,
-     * fullscreen video container, and transient status banner.
      */
     private fun buildRootLayout(): View {
         val rootFrame = FrameLayout(this).apply {
@@ -208,21 +217,12 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Cold-launch-only floating Reset pill (auto-hides after 3 seconds)
-        floatingResetButton = TextView(this).apply {
-            text = "↻ Reset Footprint"
-            visibility = View.GONE
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        // Cold-launch-only floating action row (auto-hides after 3 seconds)
+        launchActionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(20), dp(12), dp(20), dp(12))
+            visibility = View.GONE
             elevation = dp(10).toFloat()
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#DC2626"))
-                setStroke(dp(1), Color.parseColor("#FCA5A5"))
-                cornerRadius = dp(24).toFloat()
-            }
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -230,13 +230,56 @@ class MainActivity : AppCompatActivity() {
             ).apply {
                 bottomMargin = dp(36)
             }
+        }
+
+        floatingResetButton = TextView(this).apply {
+            text = "↻ Reset Footprint"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#DC2626"))
+                setStroke(dp(1), Color.parseColor("#FCA5A5"))
+                cornerRadius = dp(24).toFloat()
+            }
             setOnClickListener {
-                hideLaunchResetButtonImmediately()
+                hideLaunchOverlayImmediately()
                 if (!isResetting) {
                     confirmAndResetIdentity()
                 }
             }
         }
+
+        // One-time Setup Stats pill: ONLY shown until an auto-sync history file is linked
+        floatingSetupStatsButton = TextView(this).apply {
+            text = "📊 Setup Stats"
+            visibility = View.GONE
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1D4ED8"))
+                setStroke(dp(1), Color.parseColor("#93C5FD"))
+                cornerRadius = dp(24).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(10)
+            }
+            setOnClickListener {
+                hideLaunchOverlayImmediately()
+                startActivity(Intent(this@MainActivity, StatsActivity::class.java))
+            }
+        }
+
+        launchActionsRow.addView(floatingResetButton)
+        launchActionsRow.addView(floatingSetupStatsButton)
 
         // Floating pill notification banner for downloads, blocked sites & reset confirmations
         statusBanner = TextView(this).apply {
@@ -261,41 +304,46 @@ class MainActivity : AppCompatActivity() {
         rootFrame.addView(webViewContainer)
         rootFrame.addView(progressBar)
         rootFrame.addView(fullscreenContainer)
-        rootFrame.addView(floatingResetButton)
+        rootFrame.addView(launchActionsRow)
         rootFrame.addView(statusBanner)
 
         return rootFrame
     }
 
     /**
-     * Shows the floating Reset button for 3 seconds strictly once per app process launch.
+     * Shows the cold-launch Reset button for 3 seconds strictly once per app process launch.
+     * Also shows the one-time Setup Stats pill ONLY if no auto-sync history file is linked yet.
      */
-    private fun maybeShowLaunchResetButton() {
-        if (hasShownLaunchResetInProcess) return
-        hasShownLaunchResetInProcess = true
+    private fun maybeShowLaunchOverlay() {
+        if (hasShownLaunchOverlayInProcess) return
+        hasShownLaunchOverlayInProcess = true
 
-        floatingResetButton.alpha = 1f
-        floatingResetButton.visibility = View.VISIBLE
+        val needsStatsSetup = !StudyHistoryManager.hasValidLinkedFile(this)
+        floatingSetupStatsButton.visibility = if (needsStatsSetup) View.VISIBLE else View.GONE
 
+        launchActionsRow.alpha = 1f
+        launchActionsRow.visibility = View.VISIBLE
+
+        val visibleMs = if (needsStatsSetup) LAUNCH_SETUP_VISIBLE_MS else LAUNCH_RESET_VISIBLE_MS
         val hideTask = Runnable {
-            floatingResetButton.animate()
+            launchActionsRow.animate()
                 .alpha(0f)
                 .setDuration(250L)
                 .withEndAction {
-                    floatingResetButton.visibility = View.GONE
-                    floatingResetButton.alpha = 1f
+                    launchActionsRow.visibility = View.GONE
+                    launchActionsRow.alpha = 1f
                 }
                 .start()
         }
-        resetHideRunnable = hideTask
-        mainHandler.postDelayed(hideTask, LAUNCH_RESET_VISIBLE_MS)
+        overlayHideRunnable = hideTask
+        mainHandler.postDelayed(hideTask, visibleMs)
     }
 
-    private fun hideLaunchResetButtonImmediately() {
-        resetHideRunnable?.let { mainHandler.removeCallbacks(it) }
-        resetHideRunnable = null
-        floatingResetButton.animate().cancel()
-        floatingResetButton.visibility = View.GONE
+    private fun hideLaunchOverlayImmediately() {
+        overlayHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        overlayHideRunnable = null
+        launchActionsRow.animate().cancel()
+        launchActionsRow.visibility = View.GONE
     }
 
     /**
@@ -870,9 +918,9 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Reset Digital Footprint?")
             .setMessage(
-                "This will permanently wipe ALL app data (cookies, login sessions, local storage, " +
+                "This will permanently wipe ALL browser data (cookies, login sessions, local storage, " +
                     "IndexedDB, Service Workers, HTTP cache) and relaunch with a brand-new browser " +
-                    "fingerprint for $allowedRootDomain."
+                    "fingerprint for $allowedRootDomain.\n\nYour downloaded PDFs and external study history file are NOT affected."
             )
             .setNegativeButton("Cancel") { _, _ -> hideSystemBars() }
             .setOnCancelListener { hideSystemBars() }
@@ -885,8 +933,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Performs a true Android "Clear App Data" wipe by handing off to the isolated :wiper
-     * process (ResetActivity), which terminates this Chromium process, deletes every file in
-     * app_webview / databases / cache / files / shared_prefs, and relaunches cleanly.
+     * process (ResetActivity). External PDFs and OS-level SAF auto-sync links remain intact.
      */
     private fun performFullReset() {
         isResetting = true
@@ -943,7 +990,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         bannerHideRunnable?.let { mainHandler.removeCallbacks(it) }
-        resetHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        overlayHideRunnable?.let { mainHandler.removeCallbacks(it) }
         destroyCurrentWebView()
         super.onDestroy()
     }
