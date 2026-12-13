@@ -46,27 +46,24 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
           echo "filename=$APK_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Generate Repository Code Snapshot PDF
-        id: pdf
+      - name: Generate Repository Code Snapshot TXT
+        id: txt
         if: always()
         env:
           BUILD_OUTCOME: ${{ steps.gradle_build.outcome }}
           TARGET_DOMAIN: ${{ steps.target.outputs.domain }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
-          python3 -m pip install --quiet "fpdf2>=2.7.0"
-
           python3 - << 'PYEOF'
           import os
           from pathlib import Path
-          from fpdf import FPDF
 
           build_passed = os.environ.get("BUILD_OUTCOME", "").lower() == "success"
           target_domain = os.environ.get("TARGET_DOMAIN", "unknown") or "unknown"
           run_number = os.environ.get("RUN_NUMBER", "0")
 
-          suffix = "Code.pdf" if build_passed else "FAILED-Code.pdf"
-          pdf_filename = f"FocusLock-{target_domain}-Build-{run_number}-{suffix}"
+          suffix = "Code.txt" if build_passed else "FAILED-Code.txt"
+          txt_filename = f"FocusLock-{target_domain}-Build-{run_number}-{suffix}"
 
           EXCLUDED_DIRS = {".git", ".gradle", "build", ".idea", "__pycache__", "node_modules", ".kotlin"}
           EXCLUDED_EXTS = {
@@ -80,7 +77,7 @@ jobs:
           for dirpath, dirnames, filenames in os.walk(root):
               dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
               for fname in sorted(filenames):
-                  if fname == pdf_filename or fname.endswith(".apk"):
+                  if fname == txt_filename or fname.endswith(".apk"):
                       continue
                   full_path = Path(dirpath) / fname
                   rel_path = full_path.relative_to(root).as_posix()
@@ -94,68 +91,36 @@ jobs:
                       raw_bytes = full_path.read_bytes()
                       if b"\x00" in raw_bytes[:8192]:
                           continue
-                      content = raw_bytes.decode("utf-8", errors="replace")
+                      content = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                       code_files.append((rel_path, content))
                   except Exception:
                       continue
 
-          def to_ascii_safe(text: str) -> str:
-              text = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
-              out = []
-              for ch in text:
-                  code = ord(ch)
-                  if ch == "\n" or (32 <= code <= 126):
-                      out.append(ch)
-                  elif code <= 0xFFFF:
-                      out.append(f"\\u{code:04x}")
-                  else:
-                      out.append(f"\\U{code:08x}")
-              return "".join(out)
+          with open(txt_filename, "w", encoding="utf-8", newline="\n") as out_file:
+              for idx, (rel_path, content) in enumerate(code_files):
+                  if idx > 0:
+                      out_file.write("\n")
+                  out_file.write(f"=== {rel_path} ===\n")
+                  out_file.write(content)
+                  if not content.endswith("\n"):
+                      out_file.write("\n")
 
-          pdf = FPDF(orientation="P", unit="mm", format="A4")
-          pdf.set_compression(True)
-          pdf.set_auto_page_break(auto=True, margin=8)
-          pdf.set_margins(8, 8, 8)
-          pdf.add_page()
-
-          LINE_HEIGHT = 3.2
-          MAX_CHARS = 115
-
-          for idx, (rel_path, content) in enumerate(code_files):
-              if idx > 0:
-                  pdf.ln(3)
-
-              pdf.set_font("Courier", "B", 8.5)
-              pdf.set_x(pdf.l_margin)
-              pdf.cell(0, 4.2, to_ascii_safe(f"=== {rel_path} ==="), new_x="LMARGIN", new_y="NEXT")
-
-              pdf.set_font("Courier", "", 7.5)
-              for raw_line in to_ascii_safe(content).split("\n"):
-                  if raw_line == "":
-                      pdf.ln(LINE_HEIGHT)
-                      continue
-                  for start in range(0, len(raw_line), MAX_CHARS):
-                      chunk = raw_line[start:start + MAX_CHARS]
-                      pdf.set_x(pdf.l_margin)
-                      pdf.cell(0, LINE_HEIGHT, chunk, new_x="LMARGIN", new_y="NEXT")
-
-          pdf.output(pdf_filename)
-          size_kb = os.path.getsize(pdf_filename) / 1024.0
-          print(f"Created lightweight code PDF: {pdf_filename} ({size_kb:.1f} KB)")
+          size_kb = os.path.getsize(txt_filename) / 1024.0
+          print(f"Created lightweight code TXT: {txt_filename} ({size_kb:.1f} KB)")
 
           github_output = os.environ.get("GITHUB_OUTPUT")
           if github_output:
               with open(github_output, "a", encoding="utf-8") as out:
-                  out.write(f"filename={pdf_filename}\n")
+                  out.write(f"filename={txt_filename}\n")
           PYEOF
 
-      - name: Publish APK and Snapshot PDF to GitHub Releases
+      - name: Publish APK and Code TXT to GitHub Releases
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_OUTCOME: ${{ steps.gradle_build.outcome }}
           APK_FILE: ${{ steps.apk.outputs.filename }}
-          PDF_FILE: ${{ steps.pdf.outputs.filename }}
+          TXT_FILE: ${{ steps.txt.outputs.filename }}
           TARGET_URL: ${{ steps.target.outputs.url }}
           TARGET_DOMAIN: ${{ steps.target.outputs.domain }}
         run: |
@@ -167,21 +132,21 @@ jobs:
             ASSETS+=("$APK_FILE")
           fi
 
-          if [ -n "$PDF_FILE" ] && [ -f "$PDF_FILE" ]; then
-            ASSETS+=("$PDF_FILE")
+          if [ -n "$TXT_FILE" ] && [ -f "$TXT_FILE" ]; then
+            ASSETS+=("$TXT_FILE")
           fi
 
           if [ "${#ASSETS[@]}" -eq 0 ]; then
-            echo "No APK or PDF assets were produced; skipping GitHub Release."
+            echo "No APK or TXT assets were produced; skipping GitHub Release."
             exit 0
           fi
 
           if [ "$BUILD_OUTCOME" = "success" ]; then
             TITLE="FocusLock (${DOMAIN_LABEL}) - Build #${{ github.run_number }}"
-            NOTES="Build PASSED. Includes the 64-bit (arm64-v8a) APK locked to ${TARGET_URL} and the lightweight repository code PDF."
+            NOTES="Build PASSED. Includes the 64-bit (arm64-v8a) APK locked to ${TARGET_URL} and the repository code .txt snapshot."
           else
             TITLE="FocusLock (${DOMAIN_LABEL}) - Build #${{ github.run_number }} [FAILED]"
-            NOTES="Build FAILED (Gradle outcome: ${BUILD_OUTCOME}). Includes the lightweight repository code PDF."
+            NOTES="Build FAILED (Gradle outcome: ${BUILD_OUTCOME}). Includes the repository code .txt snapshot."
           fi
 
           gh release create "$TAG" "${ASSETS[@]}" \
