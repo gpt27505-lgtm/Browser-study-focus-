@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -18,6 +19,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.TypedValue
@@ -34,10 +36,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.webkit.WebViewDatabase
 import android.widget.FrameLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -60,6 +60,8 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     companion object {
+        const val EXTRA_JUST_RESET = "extra_just_reset"
+
         // Process-level flag: only resets when the app is killed from Recents (RAM)
         // and launched fresh again. Survives split-screen/floating-window/rotation.
         private var hasShownLaunchResetInProcess: Boolean = false
@@ -101,8 +103,16 @@ class MainActivity : AppCompatActivity() {
         // Create the initial shielded WebView and load the locked website
         attachFreshWebView(loadHome = true)
 
-        // Show the floating Reset button ONLY for 3 seconds on a fresh cold start
-        maybeShowLaunchResetButton()
+        val justReset = intent?.getBooleanExtra(EXTRA_JUST_RESET, false) == true
+        if (justReset) {
+            // Skip re-showing the Reset button immediately after a completed reset
+            hasShownLaunchResetInProcess = true
+            intent.removeExtra(EXTRA_JUST_RESET)
+            showStatusBanner("All app data wiped • Fresh identity ready", isError = false)
+        } else {
+            // Show the floating Reset button ONLY for 3 seconds on a fresh cold start
+            maybeShowLaunchResetButton()
+        }
     }
 
     override fun onResume() {
@@ -479,7 +489,6 @@ class MainActivity : AppCompatActivity() {
         mimetype: String? = "application/pdf"
     ) {
         runOnUiThread {
-            // Prevent duplicate triggers if both URL interception & DownloadListener fire
             val now = System.currentTimeMillis()
             if (url == lastDownloadUrl && (now - lastDownloadTimeMs) < 2500L) {
                 return@runOnUiThread
@@ -504,7 +513,6 @@ class MainActivity : AppCompatActivity() {
                         "User-Agent",
                         userAgent?.takeIf { it.isNotBlank() } ?: PrivacyShield.STANDARD_USER_AGENT
                     )
-                    // Only send site cookies when downloading from the locked domain itself
                     if (isUrlAllowed(url)) {
                         val cookies = CookieManager.getInstance().getCookie(url)
                         if (!cookies.isNullOrBlank()) {
@@ -622,13 +630,13 @@ class MainActivity : AppCompatActivity() {
             val url = request?.url?.toString()
             if (url != null && isLikelyPdfUrl(url)) {
                 downloadPdfFile(url)
-                return true // Download directly instead of navigating away
+                return true
             }
             if (isUrlAllowed(url)) {
-                return false // Allow navigation inside the locked WebView
+                return false
             }
             showStatusBanner("Blocked external site: ${extractHost(url)}", isError = true)
-            return true // Hard block external sites and app intents
+            return true
         }
 
         override fun shouldInterceptRequest(
@@ -638,7 +646,6 @@ class MainActivity : AppCompatActivity() {
             if (request == null) return null
             val url = request.url?.toString() ?: return null
 
-            // Handle main-frame requests (including HTTP 301/302 redirects)
             if (request.isForMainFrame) {
                 if (url == "about:blank") return null
                 if (isLikelyPdfUrl(url)) {
@@ -666,7 +673,6 @@ class MainActivity : AppCompatActivity() {
                 return null
             }
 
-            // Allow sub-resources (CSS/fonts/video streams/images) while silently blocking trackers
             val host = request.url?.host
             if (PrivacyShield.isTrackerHost(host, allowedRootDomain)) {
                 return WebResourceResponse(
@@ -693,7 +699,6 @@ class MainActivity : AppCompatActivity() {
      */
     private inner class LockedWebChromeClient : WebChromeClient() {
 
-        // Remove Android's ugly default gray video play icon before thumbnails load
         override fun getDefaultVideoPoster(): Bitmap {
             return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
         }
@@ -708,12 +713,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        /**
-         * Intercepts target="_blank" popups (such as lecture PDF links opened in a new tab):
-         * - If the popup is a PDF URL -> download it directly to Downloads.
-         * - If the popup is on the allowed domain -> load it inside the main WebView.
-         * - If the popup is any other external site -> block it immediately.
-         */
         @SuppressLint("SetJavaScriptEnabled")
         override fun onCreateWindow(
             view: WebView?,
@@ -740,7 +739,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Catch popups that trigger a direct download response (like Brave's about:blank tab)
             tempWebView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                 handleDownloadRequest(url, userAgent, contentDisposition, mimetype)
                 destroyTemp()
@@ -802,7 +800,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            // Safety cleanup so temporary popup WebViews can never leak RAM
             mainHandler.postDelayed({ destroyTemp() }, 10_000L)
 
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
@@ -820,8 +817,6 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPermissionRequest(request: PermissionRequest?) {
             if (request == null) return
-            // Allow DRM protected media playback for encrypted lecture videos,
-            // while blocking camera, microphone, and device probes
             val allowed = request.resources.filter {
                 it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
             }.toTypedArray()
@@ -849,7 +844,6 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             fullscreenContainer.visibility = View.VISIBLE
-            // Keep screen awake during fullscreen lecture playback
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             hideSystemBars()
         }
@@ -870,14 +864,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Shows a confirmation dialog before wiping all identity & session data.
+     * Shows a confirmation dialog before performing a full disk-level app data wipe.
      */
     private fun confirmAndResetIdentity() {
         AlertDialog.Builder(this)
             .setTitle("Reset Digital Footprint?")
             .setMessage(
-                "This will permanently wipe all cookies, login sessions, local storage, " +
-                    "IndexedDB, cache, and generate a brand-new browser fingerprint for $allowedRootDomain."
+                "This will permanently wipe ALL app data (cookies, login sessions, local storage, " +
+                    "IndexedDB, Service Workers, HTTP cache) and relaunch with a brand-new browser " +
+                    "fingerprint for $allowedRootDomain."
             )
             .setNegativeButton("Cancel") { _, _ -> hideSystemBars() }
             .setOnCancelListener { hideSystemBars() }
@@ -889,77 +884,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Full Brave-style wipe:
-     * 1. Clears in-page localStorage, sessionStorage, Cache API, and Service Workers.
-     * 2. Destroys the active WebView and clears disk/RAM caches.
-     * 3. Deletes all WebStorage (IndexedDB/WebSQL/Origin Storage) and all Cookies.
-     * 4. Generates a brand-new random session seed for Canvas/Audio farbling.
-     * 5. Spins up a completely fresh WebView instance.
+     * Performs a true Android "Clear App Data" wipe by handing off to the isolated :wiper
+     * process (ResetActivity), which terminates this Chromium process, deletes every file in
+     * app_webview / databases / cache / files / shared_prefs, and relaunches cleanly.
      */
     private fun performFullReset() {
         isResetting = true
-        showStatusBanner("Wiping footprint & cookies...", isError = false)
+        destroyCurrentWebView()
 
-        val cleanupJs = """
-            (function() {
-              try { localStorage.clear(); } catch (_) {}
-              try { sessionStorage.clear(); } catch (_) {}
-              try { window.name = ''; } catch (_) {}
-              try {
-                if ('caches' in window) {
-                  caches.keys().then(function(keys) {
-                    keys.forEach(function(k) { caches.delete(k); });
-                  });
-                }
-              } catch (_) {}
-              try {
-                if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-                  navigator.serviceWorker.getRegistrations().then(function(regs) {
-                    regs.forEach(function(r) { r.unregister(); });
-                  });
-                }
-              } catch (_) {}
-            })();
-        """.trimIndent()
-
-        try {
-            webView?.evaluateJavascript(cleanupJs, null)
-        } catch (_: Throwable) {
+        val wipeIntent = Intent(this, ResetActivity::class.java).apply {
+            putExtra(ResetActivity.EXTRA_MAIN_PID, Process.myPid())
         }
-
-        mainHandler.postDelayed({
-            try {
-                destroyCurrentWebView()
-
-                WebStorage.getInstance().deleteAllData()
-                WebViewDatabase.getInstance(this).clearHttpAuthUsernamePassword()
-
-                try {
-                    cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
-                    codeCacheDir?.listFiles()?.forEach { it.deleteRecursively() }
-                } catch (_: Throwable) {
-                }
-
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.removeSessionCookies(null)
-                cookieManager.removeAllCookies {
-                    cookieManager.flush()
-                    runOnUiThread {
-                        sessionSeed = PrivacyShield.generateSessionSeed()
-                        attachFreshWebView(loadHome = true)
-                        isResetting = false
-                        hideSystemBars()
-                        showStatusBanner("Footprint wiped • Fresh identity ready", isError = false)
-                    }
-                }
-            } catch (_: Throwable) {
-                sessionSeed = PrivacyShield.generateSessionSeed()
-                attachFreshWebView(loadHome = true)
-                isResetting = false
-                hideSystemBars()
-                showStatusBanner("Session reset complete", isError = false)
-            }
-        }, 180L)
+        startActivity(wipeIntent)
+        finish()
     }
 
     private fun destroyCurrentWebView() {
