@@ -1,11 +1,10 @@
 name: Build FocusLock Browser APK
 
 on:
-  push:
-    branches:
-      - main
-      - master
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -33,15 +32,23 @@ jobs:
           DOMAIN=$(echo "$URL" | sed -E 's|^https?://||; s|^www\.||; s|/.*$||; s|[^a-zA-Z0-9.-]|_|g')
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "domain=$DOMAIN" >> "$GITHUB_OUTPUT"
-          echo "Building FocusLock APK for: $URL ($DOMAIN)"
+          echo "Building 64-bit ARM64 APK for: $URL ($DOMAIN)"
 
-      - name: Build Debug APK
+      - name: Build Debug APK (64-bit arm64-v8a)
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: FocusLock-${{ steps.target.outputs.domain }}-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
-          if-no-files-found: error
+      - name: Rename APK for direct download
+        id: apk
+        run: |
+          APK_NAME="FocusLock-${{ steps.target.outputs.domain }}-arm64.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          echo "filename=$APK_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Publish direct .apk to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${{ github.run_number }}-${{ github.run_attempt }}"
+          gh release create "$TAG" "${{ steps.apk.outputs.filename }}" \
+            --title "FocusLock (${{ steps.target.outputs.domain }}) - Build #${{ github.run_number }}" \
+            --notes "Direct 64-bit (arm64-v8a) Android APK locked to ${{ steps.target.outputs.url }}. Tap the .apk file under Assets to download and install directly."
