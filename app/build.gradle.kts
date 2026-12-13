@@ -54,6 +54,11 @@ android {
         versionCode = 1
         versionName = "1.0"
 
+        // Target modern 64-bit Android phones only (ARM64)
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
         // Expose locked site settings to Kotlin code
         buildConfigField("String", "TARGET_URL", normalizedTargetUrl.asBuildConfigString())
         buildConfigField("String", "TARGET_ROOT_DOMAIN", rootDomain.asBuildConfigString())
