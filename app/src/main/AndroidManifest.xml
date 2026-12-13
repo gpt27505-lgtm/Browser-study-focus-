@@ -31,6 +31,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Runs in an isolated process without WebView so all Chromium data can be wiped cleanly -->
+        <activity
+            android:name=".ResetActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:process=":wiper"
+            android:theme="@style/Theme.FocusLock" />
+
     </application>
 
 </manifest>
