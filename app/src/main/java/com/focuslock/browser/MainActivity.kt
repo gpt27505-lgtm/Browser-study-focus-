@@ -66,6 +66,10 @@ class MainActivity : AppCompatActivity() {
         // and launched fresh again. Survives split-screen/floating-window/rotation.
         private var hasShownLaunchResetInProcess: Boolean = false
         private const val LAUNCH_RESET_VISIBLE_MS: Long = 3000L
+
+        // Set to false if your target website does NOT use DRM-protected video streams.
+        // Keeping this false prevents Widevine from exposing a device-bound media ID.
+        private const val ALLOW_DRM_VIDEO: Boolean = true
     }
 
     private val targetUrl: String = BuildConfig.TARGET_URL
@@ -76,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var floatingResetButton: TextView
     private lateinit var statusBanner: TextView
+    private lateinit var runtimeProfile: PrivacyShield.RuntimeProfile
 
     private var webView: WebView? = null
     private var customView: View? = null
@@ -323,7 +328,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Creates a brand-new, hardened WebView instance optimized for fullscreen video playback,
-     * strict domain lock, PDF downloads, and Brave-style anti-fingerprinting.
+     * strict domain lock, PDF downloads, and anti-fingerprinting.
      */
     @SuppressLint("SetJavaScriptEnabled")
     private fun attachFreshWebView(loadHome: Boolean) {
@@ -361,8 +366,9 @@ class MainActivity : AppCompatActivity() {
         settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = false
 
-        // Force standard, high-population Chrome Mobile User-Agent
-        settings.userAgentString = PrivacyShield.STANDARD_USER_AGENT
+        // Build dynamic profile matching the device's real WebView major version & form factor
+        runtimeProfile = PrivacyShield.buildRuntimeProfile(this)
+        PrivacyShield.applyUserAgentAndClientHints(settings, runtimeProfile)
 
         // Suppress the X-Requested-With header so websites cannot detect the app package
         if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
@@ -377,8 +383,8 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(freshWebView, false)
 
-        // Inject the Brave-style privacy & anti-fingerprinting shield BEFORE page scripts run
-        val shieldScript = PrivacyShield.buildDocumentStartScript(sessionSeed)
+        // Inject the hardened privacy & anti-fingerprinting shield BEFORE page scripts run
+        val shieldScript = PrivacyShield.buildDocumentStartScript(sessionSeed, runtimeProfile)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
                 WebViewCompat.addDocumentStartJavaScript(freshWebView, shieldScript, setOf("*"))
@@ -386,7 +392,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Bridge for saving JS-generated blob: PDF downloads to the tablet Downloads folder
+        // Bridge for saving JS-generated blob: PDF downloads to the device Downloads folder
         freshWebView.addJavascriptInterface(BlobDownloadBridge(), "FocusLockBlobSaver")
 
         freshWebView.webViewClient = LockedWebViewClient(shieldScript)
@@ -401,7 +407,8 @@ class MainActivity : AppCompatActivity() {
         webViewContainer.addView(freshWebView)
 
         if (loadHome) {
-            freshWebView.loadUrl(targetUrl)
+            val cleanHomeUrl = PrivacyShield.stripTrackingParamsIfNeeded(targetUrl) ?: targetUrl
+            freshWebView.loadUrl(cleanHomeUrl)
         }
     }
 
@@ -479,12 +486,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Downloads a PDF directly into the tablet's public Downloads folder using Android's
+     * Downloads a PDF directly into the device's public Downloads folder using Android's
      * system DownloadManager (zero extra storage permissions needed on Android 10+).
      */
     private fun downloadPdfFile(
         url: String,
-        userAgent: String? = PrivacyShield.STANDARD_USER_AGENT,
+        userAgent: String? = null,
         contentDisposition: String? = null,
         mimetype: String? = "application/pdf"
     ) {
@@ -500,6 +507,8 @@ class MainActivity : AppCompatActivity() {
                 val effectiveMime = mimetype?.takeIf { it.isNotBlank() } ?: "application/pdf"
                 val rawName = URLUtil.guessFileName(url, contentDisposition, effectiveMime)
                 val fileName = sanitizePdfFileName(rawName)
+                val effectiveUserAgent = userAgent?.takeIf { it.isNotBlank() }
+                    ?: runtimeProfile.userAgent
 
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
                     setTitle(fileName)
@@ -509,10 +518,7 @@ class MainActivity : AppCompatActivity() {
                         DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
                     )
                     setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-                    addRequestHeader(
-                        "User-Agent",
-                        userAgent?.takeIf { it.isNotBlank() } ?: PrivacyShield.STANDARD_USER_AGENT
-                    )
+                    addRequestHeader("User-Agent", effectiveUserAgent)
                     if (isUrlAllowed(url)) {
                         val cookies = CookieManager.getInstance().getCookie(url)
                         if (!cookies.isNullOrBlank()) {
@@ -617,7 +623,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Custom WebViewClient enforcing the strict domain lock, allowing PDF downloads,
-     * and blocking cross-site trackers.
+     * stripping tracking query parameters, and blocking cross-site trackers.
      */
     private inner class LockedWebViewClient(
         private val fallbackShieldScript: String
@@ -633,6 +639,11 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             if (isUrlAllowed(url)) {
+                val cleaned = PrivacyShield.stripTrackingParamsIfNeeded(url!!)
+                if (cleaned != null && cleaned != url) {
+                    view?.loadUrl(cleaned)
+                    return true
+                }
                 return false
             }
             showStatusBanner("Blocked external site: ${extractHost(url)}", isError = true)
@@ -694,7 +705,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Custom WebChromeClient optimized for fullscreen video playback, DRM lecture streams,
+     * Custom WebChromeClient optimized for fullscreen video playback, optional DRM streams,
      * strict popup/PDF-tab handling, and privacy-safe permissions.
      */
     private inner class LockedWebChromeClient : WebChromeClient() {
@@ -724,7 +735,7 @@ class MainActivity : AppCompatActivity() {
 
             val tempWebView = WebView(this@MainActivity)
             tempWebView.settings.javaScriptEnabled = true
-            tempWebView.settings.userAgentString = PrivacyShield.STANDARD_USER_AGENT
+            PrivacyShield.applyUserAgentAndClientHints(tempWebView.settings, runtimeProfile)
 
             var destroyed = false
             fun destroyTemp() {
@@ -757,7 +768,8 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
                     if (isUrlAllowed(target)) {
-                        webView?.loadUrl(target!!)
+                        val cleaned = PrivacyShield.stripTrackingParamsIfNeeded(target!!) ?: target
+                        webView?.loadUrl(cleaned)
                     } else {
                         showStatusBanner("Blocked popup: ${extractHost(target)}", isError = true)
                     }
@@ -817,6 +829,10 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPermissionRequest(request: PermissionRequest?) {
             if (request == null) return
+            if (!ALLOW_DRM_VIDEO) {
+                request.deny()
+                return
+            }
             val allowed = request.resources.filter {
                 it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
             }.toTypedArray()
